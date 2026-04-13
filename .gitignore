@@ -1,0 +1,25 @@
+# Binaries
+gfg
+gfg-mcp
+*.exe
+
+# Go
+vendor/
+
+# Graph database
+*.db
+*.db-wal
+*.db-shm
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build
+dist/

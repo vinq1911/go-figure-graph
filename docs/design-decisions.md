@@ -45,24 +45,43 @@ Each decision records the choice made, alternatives considered, and rationale. F
 
 ---
 
-## D-03: SQLite for graph storage (retained from code-review-graph)
+## D-03: Native Go graph store (revised from code-review-graph's SQLite)
 
-**Choice:** Keep SQLite as the graph store rather than switching to a graph database.
+**Choice:** Native Go adjacency-list graph with gob serialization to disk. Replaces code-review-graph's SQLite approach.
 
-**Alternatives:**
-- (a) Neo4j / DGraph
-- (b) BadgerDB / Pebble (embedded KV)
-- (c) SQLite with CTE queries
+**Alternatives considered:**
+- (a) SQLite with CTE queries (what code-review-graph uses)
+- (b) Neo4j / DGraph (external graph DB)
+- (c) BadgerDB / Pebble (embedded KV)
+- (d) Native Go maps + adjacency lists
 
-**Rationale:**
-- Recursive CTEs handle impact radius queries efficiently
-- WAL mode provides concurrent read access with single writer
-- Zero external dependencies (embedded, single file)
-- FTS5 virtual tables for full-text search built-in
-- code-review-graph already validated this approach at scale (27K+ files)
-- Schema migrations are straightforward
+**Why not SQLite:**
+- Recursive CTEs add SQL parsing overhead on every traversal (the hot path)
+- FTS5 is redundant since InsaneSearch replaces text search with FHRR probes
+- SQLite page cache adds memory we're trying to minimize
+- Graph algorithms (BFS, Leiden, flow tracing) must pull data into Go structs anyway
+- CGo dependency (go-sqlite3) adds build complexity and cross-compilation pain
 
-**Risk:** Complex graph algorithms (community detection) must run in Go rather than in-database. Acceptable since Leiden is already an in-memory algorithm.
+**Why native Go (d):**
+- Graph traversal is direct map/slice lookup -- O(1) per hop vs SQL round-trip
+- Lower memory (no page cache, no SQL engine overhead)
+- Zero CGo, pure Go -- trivial cross-compilation
+- Natural fit with InsaneSearch and fragmind (all in-process Go data structures)
+- Graph algorithms operate directly on the store without ETL
+- Read-heavy, write-rare workload (build once, update incrementally) suits in-memory
+
+**Persistence strategy:**
+- `encoding/gob` serialization to disk on shutdown / after builds
+- Atomic writes: serialize to temp file, then rename (crash-safe)
+- Startup: deserialize from disk, fast (gob is efficient for Go types)
+- Optional: periodic checkpoint during long watch sessions
+
+**Concurrency model:**
+- `sync.RWMutex` on the graph (readers don't block each other)
+- Writes are serialized (single goroutine owns mutations)
+- Probe/traversal is read-only (RLock)
+
+**Risk:** No ad-hoc SQL queries for debugging. Mitigated by `gfg status` structured dumps and `gfg inspect` commands. Also: graph rebuilds from source are fast (<5s for 10K files), so the serialized file is a cache, not source of truth.
 
 ---
 

@@ -9,18 +9,20 @@
 
 ## Phase 1: Graph Store
 
-Port the core SQLite graph from code-review-graph.
+Native Go in-memory graph with adjacency-list indexes and gob persistence.
 
-- [ ] Schema definition (nodes, edges, flows, communities, FTS5)
-- [ ] Migration system (idempotent, versioned)
-- [ ] Node/Edge CRUD operations
-- [ ] Impact radius query (recursive CTE, bidirectional, depth-limited)
-- [ ] Batch insert with transaction management
-- [ ] File-level atomic replace (store_file_nodes_edges equivalent)
-- [ ] WAL mode configuration
-- [ ] Unit tests (graph operations, CTE traversal, concurrency)
+- [ ] Types: Node, Edge, NodeKind, EdgeKind with weights
+- [ ] Graph struct: maps for nodes, byName, byFile, byKind, forward/backward adjacency
+- [ ] Node/Edge CRUD (AddNode, AddEdge, RemoveNode, RemoveEdge)
+- [ ] File-level atomic replace (ReplaceFile: remove old nodes/edges, insert new)
+- [ ] Lookup: ByID, ByName, ByFile, ByKind
+- [ ] Impact radius: BFS on forward+backward adjacency lists, depth-limited
+- [ ] Keyword search: substring match on node names/qualified names
+- [ ] Gob persistence: Save (atomic temp+rename), Load
+- [ ] Concurrency: RWMutex (readers don't block, writes serialized)
+- [ ] Unit tests (CRUD, BFS traversal, persistence round-trip, concurrency)
 
-**Exit criteria:** Can store nodes/edges, query impact radius, pass all graph tests.
+**Exit criteria:** Can store nodes/edges, BFS impact radius, persist/reload, pass all tests.
 
 ## Phase 2: Parser
 

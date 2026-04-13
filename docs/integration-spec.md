@@ -88,11 +88,11 @@ func (s *DualStore) Search(query string, k int) []SearchResult {
     // 2. FHRR probe
     fieldResults := s.field.Probe(cue, k*2)
 
-    // 3. FTS5 probe (if query has keywords)
-    ftsResults := s.graph.FTS5Search(query, k*2)
+    // 3. Keyword probe (substring match on graph indexes)
+    keywordResults := s.graph.KeywordSearch(query, k*2)
 
     // 4. RRF merge (k=60)
-    merged := reciprocalRankFusion(fieldResults, ftsResults, 60)
+    merged := reciprocalRankFusion(fieldResults, keywordResults, 60)
 
     // 5. Return top-k
     return merged[:min(k, len(merged))]
@@ -168,8 +168,8 @@ Multi-agent mode (with pigeon):
   gfg-mcp[A] <-> DualStore <-> pigeon daemon <-> DualStore <-> gfg-mcp[B]
                      |                                 |
                      v                                 v
-                 SQLite[A]                         SQLite[B]
-                 (read-only replica or shared)
+                 graph[A].gob                      graph[B].gob
+                 (local cache, synced via pigeon)
 ```
 
 ### COI Concept Encoding
@@ -451,38 +451,68 @@ func (p *Palace) GenerateL3(nodeIDs []int64) string {
 
 ```go
 type TemporalStore struct {
-    db *sql.DB // same SQLite database, separate table
+    mu    sync.RWMutex
+    facts []TemporalFact
+    // Indexes for fast lookup
+    bySubject   map[string][]int  // subject -> fact indices
+    byPredicate map[string][]int  // predicate -> fact indices
 }
 
 type TemporalFact struct {
-    ID         int64
-    Subject    string  // qualified name
-    Predicate  string  // edge kind
-    Object     string  // qualified name
-    ValidFrom  int64   // unix nanoseconds
-    ValidTo    int64   // 0 = current
+    ID         uint64
+    Subject    string   // qualified name
+    Predicate  string   // edge kind
+    Object     string   // qualified name
+    ValidFrom  int64    // unix nanoseconds
+    ValidTo    int64    // 0 = current
     Confidence float32
     Source     string   // "parser", "git", "user"
 }
 
-// Record a new fact
+// Record a new fact (invalidates any existing open fact with same triple)
 func (t *TemporalStore) Assert(subject, predicate, object string, now int64) {
-    // Invalidate any existing open fact with same subject+predicate+object
-    t.db.Exec(`UPDATE temporal_facts SET valid_to = ? WHERE subject = ? AND predicate = ? AND object = ? AND valid_to = 0`, now, subject, predicate, object)
+    t.mu.Lock()
+    defer t.mu.Unlock()
+    // Invalidate existing open facts
+    for _, idx := range t.bySubject[subject] {
+        f := &t.facts[idx]
+        if f.Predicate == predicate && f.Object == object && f.ValidTo == 0 {
+            f.ValidTo = now
+        }
+    }
     // Insert new open fact
-    t.db.Exec(`INSERT INTO temporal_facts (subject, predicate, object, valid_from, valid_to, confidence, source) VALUES (?, ?, ?, ?, 0, 1.0, 'parser')`, subject, predicate, object, now)
+    t.insertLocked(TemporalFact{
+        Subject: subject, Predicate: predicate, Object: object,
+        ValidFrom: now, Confidence: 1.0, Source: "parser",
+    })
 }
 
 // Query: what did X call at time T?
 func (t *TemporalStore) QueryAt(subject, predicate string, atTime int64) []TemporalFact {
-    rows, _ := t.db.Query(`SELECT * FROM temporal_facts WHERE subject = ? AND predicate = ? AND valid_from <= ? AND (valid_to = 0 OR valid_to > ?)`, subject, predicate, atTime, atTime)
-    // ...
+    t.mu.RLock()
+    defer t.mu.RUnlock()
+    var results []TemporalFact
+    for _, idx := range t.bySubject[subject] {
+        f := t.facts[idx]
+        if f.Predicate == predicate && f.ValidFrom <= atTime && (f.ValidTo == 0 || f.ValidTo > atTime) {
+            results = append(results, f)
+        }
+    }
+    return results
 }
 
 // Query: when did this relationship change?
 func (t *TemporalStore) History(subject, predicate, object string) []TemporalFact {
-    rows, _ := t.db.Query(`SELECT * FROM temporal_facts WHERE subject = ? AND predicate = ? AND object = ? ORDER BY valid_from`, subject, predicate, object)
-    // ...
+    t.mu.RLock()
+    defer t.mu.RUnlock()
+    var results []TemporalFact
+    for _, idx := range t.bySubject[subject] {
+        f := t.facts[idx]
+        if f.Predicate == predicate && f.Object == object {
+            results = append(results, f)
+        }
+    }
+    return results
 }
 ```
 
@@ -506,7 +536,7 @@ type DualStore struct {
 func (d *DualStore) UpdateFile(filePath string, nodes []graph.Node, edges []graph.Edge) error {
     now := time.Now().UnixNano()
 
-    // 1. Graph (SQLite transaction)
+    // 1. Graph (atomic file replace under write lock)
     if err := d.graph.ReplaceFile(filePath, nodes, edges); err != nil {
         return err
     }

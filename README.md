@@ -22,7 +22,7 @@ Claude / MCP Clients
 |                                                   |
 |  Palace Layer          Graph Layer                |
 |  (MemPalace)           (code-review-graph)        |
-|  Wings/Rooms/Halls     SQLite edges               |
+|  Wings/Rooms/Halls     Adjacency lists            |
 |  AAAK compression      tree-sitter AST            |
 |  L0-L3 loading         Impact radius / flows      |
 |       |                       |                   |
@@ -43,7 +43,7 @@ Claude / MCP Clients
 
 Every code entity gets two representations:
 
-1. **Graph node** in SQLite -- explicit edges (CALLS, IMPORTS, INHERITS) for deterministic traversal
+1. **Graph node** in native adjacency lists -- explicit edges (CALLS, IMPORTS, INHERITS) for deterministic traversal
 2. **Hypervector** in the semantic field -- for associative retrieval via partial cues
 
 ```go
@@ -73,10 +73,12 @@ Probe with a partial cue ("a Python function related to auth") and get back the 
 | Dimension | Python | Go |
 |-----------|--------|-----|
 | Memory | 100-500 MB | 10-50 MB |
+| Graph | SQLite + CTE queries | Native adjacency lists (zero SQL overhead) |
 | Parse | tree-sitter via Python bindings | tree-sitter via CGo |
 | Search | sentence-transformers (384-dim) | FHRR hypervectors (16384-dim, no ML) |
 | IPC | N/A (single process) | shared-memory rings (~167ns) |
 | Concurrency | asyncio.to_thread() | goroutines + lock-free rings |
+| CGo deps | go-sqlite3 | tree-sitter only |
 
 ## Project Structure
 
@@ -86,7 +88,7 @@ go-figure-graph/
     gfg/              CLI (build, update, watch, serve)
     gfg-mcp/          MCP server (stdio)
   pkg/
-    graph/             SQLite graph store
+    graph/             Native Go graph store
     parser/            tree-sitter AST extraction
     field/             InsaneSearch semantic field
     palace/            MemPalace organization

@@ -56,34 +56,51 @@ go-figure-graph is a four-layer system that combines structural code analysis, a
 
 ### Layer 1: Graph Store
 
-Ported from code-review-graph's SQLite-backed graph. This is the deterministic, structural backbone.
+Native Go in-memory graph with adjacency lists. Pure Go, zero CGo, zero SQL overhead.
 
 **Entities:**
 
 ```go
 type Node struct {
-    ID            int64
-    QualifiedName string  // e.g. "pkg/auth.Validate"
-    Name          string  // e.g. "Validate"
-    Kind          NodeKind // File, Class, Function, Type, Test, ...
+    ID            uint32
+    QualifiedName string    // e.g. "pkg/auth.Validate"
+    Name          string    // e.g. "Validate"
+    Kind          NodeKind  // File, Class, Function, Type, Test, ...
     FilePath      string
     LineStart     int
     LineEnd       int
     Language      string
     ParentName    string
-    Params        string  // serialized parameter list
+    Params        string    // serialized parameter list
     ReturnType    string
     IsTest        bool
-    FileHash      string  // SHA256 for incremental update
-    Extra         []byte  // JSON extension blob
+    FileHash      string    // SHA256 for incremental update
+    Extra         map[string]string // extension metadata
 }
 
 type Edge struct {
-    ID              int64
-    SourceQualified string
-    TargetQualified string
-    Kind            EdgeKind
-    Weight          float64
+    Source uint32   // node ID
+    Target uint32   // node ID
+    Kind   EdgeKind
+    Weight float32
+}
+```
+
+**Internal storage:**
+
+```go
+type Graph struct {
+    mu    sync.RWMutex
+
+    nodes map[uint32]*Node              // id -> node
+    byName map[string]uint32            // qualified_name -> id
+    byFile map[string][]uint32          // file_path -> node ids
+    byKind map[NodeKind][]uint32        // kind -> node ids
+
+    forward  map[uint32][]Edge          // node -> outgoing edges
+    backward map[uint32][]Edge          // node -> incoming edges
+
+    nextID uint32
 }
 ```
 
@@ -100,14 +117,15 @@ type Edge struct {
 | DEPENDS_ON | 0.6 | Dependency reference |
 | REFERENCES | 0.3 | Generic reference |
 
-**Query patterns:**
+**Query patterns (all direct map/slice traversal, no SQL):**
 
-- **Impact radius** -- recursive CTE traversing edges bidirectionally with depth limit
+- **Impact radius** -- BFS on forward+backward adjacency lists with depth limit
 - **Execution flows** -- BFS from entry points (main, handlers, tests) with max depth 15
-- **Community detection** -- Leiden algorithm on weighted edge graph
-- **Change detection** -- git diff line ranges mapped to overlapping node spans
+- **Community detection** -- Leiden algorithm operates directly on adjacency lists
+- **Change detection** -- git diff line ranges matched against byFile index
+- **Lookup** -- O(1) by ID, by qualified name, or by file path
 
-**Schema versioning:** Migrations table tracks v1..vN, each migration is idempotent.
+**Persistence:** gob serialization to disk. Atomic write (temp + rename). Source of truth is always the source code -- the serialized graph is a rebuild cache.
 
 ### Layer 2: Semantic Field (InsaneSearch)
 
@@ -293,7 +311,7 @@ Node/Edge extraction (recursive AST walk)
 Scope resolution (imports, parent scopes)
     |
     v
-+---> SQLite graph store (nodes, edges, FTS5 index)
++---> Native graph store (nodes, edges, adjacency lists)
 |
 +---> Semantic field (FHRR encode, HNSW insert)
 |
@@ -340,7 +358,7 @@ Return to MCP client
 
 ## Concurrency Model
 
-- **Graph store:** Single-writer (SQLite WAL), concurrent readers
+- **Graph store:** RWMutex -- concurrent readers, serialized writers
 - **Semantic field:** RWMutex on entries, separate HNSW lock (probe is read-only)
 - **Palace cache:** Read-mostly, invalidated on graph updates
 - **Pigeon IPC:** Lock-free SPSC rings (one per fragment pair)
@@ -348,7 +366,7 @@ Return to MCP client
 
 ## Security
 
-- All SQL queries use parameterized statements
+- No SQL injection surface (no SQL)
 - Control character sanitization on all user-supplied strings
 - Subprocess timeouts on git operations
 - No network access required (embeddings are local FHRR, not cloud)

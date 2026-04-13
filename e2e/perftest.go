@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vinq1911/go-figure-graph/pkg/engram"
+	"github.com/vinq1911/go-figure-graph/pkg/field"
 	"github.com/vinq1911/go-figure-graph/pkg/graph"
 )
 
@@ -44,6 +45,15 @@ type PerfReport struct {
 	EngramProbeCachedP50 time.Duration
 	EngramProbeCachedP95 time.Duration
 	EngramBucketsFilled  int
+
+	// Field (InsaneSearch FHRR)
+	FieldIndexP50      time.Duration
+	FieldIndexP95      time.Duration
+	FieldProbeP50      time.Duration
+	FieldProbeP95      time.Duration
+	FieldIndexTotalDur time.Duration
+	FieldSize          int
+	HeapAfterFieldMB   float64
 
 	// Concurrency
 	ConcurrentOpsPerSec float64
@@ -202,6 +212,47 @@ func RunPerfBenchmark(name, repoPath string) (*PerfReport, error) {
 		r.HeapAfterEngramMB = float64(m2.HeapAlloc) / 1024 / 1024
 	}
 
+	// --- Field (InsaneSearch FHRR) benchmarks ---
+	{
+		f := field.New()
+		allNodes := g.AllNodes()
+
+		// Index all nodes
+		start = time.Now()
+		f.IndexBatch(allNodes)
+		r.FieldIndexTotalDur = time.Since(start)
+		r.FieldSize = f.Size()
+
+		// Per-node index latency
+		{
+			var indexLatencies []time.Duration
+			f2 := field.New()
+			for i := 0; i < min(len(allNodes), 200); i++ {
+				start := time.Now()
+				f2.Index(allNodes[i])
+				indexLatencies = append(indexLatencies, time.Since(start))
+			}
+			sort.Slice(indexLatencies, func(i, j int) bool { return indexLatencies[i] < indexLatencies[j] })
+			r.FieldIndexP50 = percentile(indexLatencies, 50)
+			r.FieldIndexP95 = percentile(indexLatencies, 95)
+		}
+
+		// Probe latency (FHRR search vs KeywordSearch)
+		{
+			latencies := benchmarkOp(500, func() {
+				term := searchTerms[time.Now().UnixNano()%int64(len(searchTerms))]
+				f.Search(term, 10)
+			})
+			r.FieldProbeP50 = percentile(latencies, 50)
+			r.FieldProbeP95 = percentile(latencies, 95)
+		}
+
+		runtime.GC()
+		var mf runtime.MemStats
+		runtime.ReadMemStats(&mf)
+		r.HeapAfterFieldMB = float64(mf.HeapAlloc) / 1024 / 1024
+	}
+
 	// --- Concurrent stress ---
 	{
 		goroutines := 50
@@ -305,6 +356,10 @@ func (r *PerfReport) FormatReport() string {
 	sb.WriteString(fmt.Sprintf("  Engram Touch p95:   %v\n", r.EngramTouchColdP95))
 	sb.WriteString(fmt.Sprintf("  Engram Probe p50:   %v\n", r.EngramProbeCachedP50))
 	sb.WriteString(fmt.Sprintf("  Engram Probe p95:   %v\n", r.EngramProbeCachedP95))
+	sb.WriteString(fmt.Sprintf("  Field Index p50:    %v\n", r.FieldIndexP50))
+	sb.WriteString(fmt.Sprintf("  Field Index p95:    %v\n", r.FieldIndexP95))
+	sb.WriteString(fmt.Sprintf("  Field Probe p50:    %v  (vs KeywordSearch p50: %v)\n", r.FieldProbeP50, r.KeywordSearchP50))
+	sb.WriteString(fmt.Sprintf("  Field Probe p95:    %v\n", r.FieldProbeP95))
 	sb.WriteString(fmt.Sprintf("  Save:               %v\n", r.SaveDuration))
 	sb.WriteString(fmt.Sprintf("  Load:               %v\n\n", r.LoadDuration))
 
@@ -313,6 +368,7 @@ func (r *PerfReport) FormatReport() string {
 
 	sb.WriteString("Memory:\n")
 	sb.WriteString(fmt.Sprintf("  After parse:  %.1f MB\n", r.HeapAfterParseMB))
+	sb.WriteString(fmt.Sprintf("  After field:  %.1f MB  (field indexed %d thoughts in %v)\n", r.HeapAfterFieldMB, r.FieldSize, r.FieldIndexTotalDur))
 	sb.WriteString(fmt.Sprintf("  After engram: %.1f MB\n", r.HeapAfterEngramMB))
 	sb.WriteString(fmt.Sprintf("  Final heap:   %.1f MB\n\n", r.HeapAllocMB))
 

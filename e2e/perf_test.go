@@ -70,8 +70,8 @@ func TestPerf_AllRepos(t *testing.T) {
 }
 
 func formatComparisonTable(reports []*PerfReport) string {
-	header := fmt.Sprintf("%-20s %8s %8s %8s %12s %12s %12s %12s %10s %10s\n",
-		"Repo", "Files", "Nodes", "Edges", "Parse", "IR p50", "Search p50", "Probe p50", "Save", "Heap MB")
+	header := fmt.Sprintf("%-20s %8s %8s %8s %12s %12s %12s %12s %12s %10s\n",
+		"Repo", "Files", "Nodes", "Edges", "Parse", "KW Search", "FHRR Probe", "Engram", "Field idx", "Heap MB")
 	sep := ""
 	for i := 0; i < len(header)-1; i++ {
 		sep += "-"
@@ -81,17 +81,17 @@ func formatComparisonTable(reports []*PerfReport) string {
 	result := "=== SCALING COMPARISON ===\n" + header + sep
 
 	for _, r := range reports {
-		result += fmt.Sprintf("%-20s %8d %8d %8d %12v %12v %12v %12v %10v %10.1f\n",
+		result += fmt.Sprintf("%-20s %8d %8d %8d %12v %12v %12v %12v %12v %10.1f\n",
 			r.RepoName,
 			r.ParseStats.FilesParsed,
 			r.ParseStats.NodesCreated,
 			r.ParseStats.EdgesCreated,
 			r.ParseDuration.Round(100*time.Microsecond),
-			r.ImpactRadiusP50,
 			r.KeywordSearchP50,
+			r.FieldProbeP50,
 			r.EngramProbeCachedP50,
-			r.SaveDuration.Round(100*time.Microsecond),
-			r.HeapAllocMB,
+			r.FieldIndexTotalDur.Round(100*time.Microsecond),
+			r.HeapAfterFieldMB,
 		)
 	}
 

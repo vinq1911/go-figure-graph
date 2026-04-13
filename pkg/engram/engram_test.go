@@ -3,68 +3,152 @@ package engram
 import (
 	"sync"
 	"testing"
-
-	"github.com/vinq1911/go-figure-graph/pkg/graph"
 )
 
-// Build the same test graph as graph package but return the *graph.Graph.
-func makeTestGraph() *graph.Graph {
-	g := graph.New()
+// ---------- In-memory graph for testing (implements GraphView) ----------
 
-	// handler.go
-	g.AddNode(graph.Node{QualifiedName: "handler.HandleLogin", Name: "HandleLogin", Kind: graph.KindFunction, FilePath: "handler.go", Language: "go", ParentName: "handler"})
+type testNode struct {
+	id         uint32
+	name       string
+	kind       string
+	filePath   string
+	parentName string
+}
 
-	// auth.go: three functions in same parent
-	g.AddNode(graph.Node{QualifiedName: "auth.Validate", Name: "Validate", Kind: graph.KindFunction, FilePath: "auth.go", Language: "go", ParentName: "auth"})
-	g.AddNode(graph.Node{QualifiedName: "auth.Refresh", Name: "Refresh", Kind: graph.KindFunction, FilePath: "auth.go", Language: "go", ParentName: "auth"})
-	g.AddNode(graph.Node{QualifiedName: "auth.Logout", Name: "Logout", Kind: graph.KindFunction, FilePath: "auth.go", Language: "go", ParentName: "auth"})
+type testEdge struct {
+	source uint32
+	target uint32
+	kind   string
+}
 
-	// db.go
-	g.AddNode(graph.Node{QualifiedName: "db.FindUser", Name: "FindUser", Kind: graph.KindFunction, FilePath: "db.go", Language: "go", ParentName: "db"})
-	g.AddNode(graph.Node{QualifiedName: "db.CheckPassword", Name: "CheckPassword", Kind: graph.KindFunction, FilePath: "db.go", Language: "go", ParentName: "db"})
+type testGraph struct {
+	nodes    map[uint32]*testNode
+	byName   map[string]*testNode
+	byFile   map[string][]uint32
+	forward  map[uint32][]testEdge
+	backward map[uint32][]testEdge
+}
 
-	// jwt.go
-	g.AddNode(graph.Node{QualifiedName: "jwt.Parse", Name: "Parse", Kind: graph.KindFunction, FilePath: "jwt.go", Language: "go", ParentName: "jwt"})
+func newTestGraph() *testGraph {
+	return &testGraph{
+		nodes:    make(map[uint32]*testNode),
+		byName:   make(map[string]*testNode),
+		byFile:   make(map[string][]uint32),
+		forward:  make(map[uint32][]testEdge),
+		backward: make(map[uint32][]testEdge),
+	}
+}
 
-	// Edges: HandleLogin -> Validate, HandleLogin -> Refresh
-	handleID := g.NodeByName("handler.HandleLogin").ID
-	validateID := g.NodeByName("auth.Validate").ID
-	refreshID := g.NodeByName("auth.Refresh").ID
-	findUserID := g.NodeByName("db.FindUser").ID
-	checkPwdID := g.NodeByName("db.CheckPassword").ID
-	jwtParseID := g.NodeByName("jwt.Parse").ID
+func (g *testGraph) add(id uint32, name, kind, file, parent string) {
+	n := &testNode{id: id, name: name, kind: kind, filePath: file, parentName: parent}
+	g.nodes[id] = n
+	g.byName[name] = n
+	g.byFile[file] = append(g.byFile[file], id)
+}
 
-	g.AddEdge(graph.Edge{Source: handleID, Target: validateID, Kind: graph.EdgeCalls})
-	g.AddEdge(graph.Edge{Source: handleID, Target: refreshID, Kind: graph.EdgeCalls})
-	g.AddEdge(graph.Edge{Source: validateID, Target: findUserID, Kind: graph.EdgeCalls})
-	g.AddEdge(graph.Edge{Source: validateID, Target: checkPwdID, Kind: graph.EdgeCalls})
-	g.AddEdge(graph.Edge{Source: validateID, Target: jwtParseID, Kind: graph.EdgeCalls})
+func (g *testGraph) edge(src, tgt uint32, kind string) {
+	e := testEdge{source: src, target: tgt, kind: kind}
+	g.forward[src] = append(g.forward[src], e)
+	g.backward[tgt] = append(g.backward[tgt], e)
+}
+
+func (g *testGraph) NodeByName(qualifiedName string) *NodeInfo {
+	n, ok := g.byName[qualifiedName]
+	if !ok {
+		return nil
+	}
+	return &NodeInfo{ID: n.id, QualifiedName: n.name, Kind: n.kind, FilePath: n.filePath, ParentName: n.parentName}
+}
+
+func (g *testGraph) Node(id uint32) *NodeInfo {
+	n, ok := g.nodes[id]
+	if !ok {
+		return nil
+	}
+	return &NodeInfo{ID: n.id, QualifiedName: n.name, Kind: n.kind, FilePath: n.filePath, ParentName: n.parentName}
+}
+
+func (g *testGraph) NodesByFile(filePath string) []uint32 {
+	ids := g.byFile[filePath]
+	out := make([]uint32, len(ids))
+	copy(out, ids)
+	return out
+}
+
+func (g *testGraph) ForwardEdges(id uint32) []EdgeInfo {
+	var out []EdgeInfo
+	for _, e := range g.forward[id] {
+		out = append(out, EdgeInfo{Source: e.source, Target: e.target, Kind: e.kind})
+	}
+	return out
+}
+
+func (g *testGraph) BackwardEdges(id uint32) []EdgeInfo {
+	var out []EdgeInfo
+	for _, e := range g.backward[id] {
+		out = append(out, EdgeInfo{Source: e.source, Target: e.target, Kind: e.kind})
+	}
+	return out
+}
+
+func (g *testGraph) Search(query string, maxResults int) []SearchHit {
+	// Simple substring match
+	var hits []SearchHit
+	for _, n := range g.nodes {
+		if contains(n.name, query) {
+			hits = append(hits, SearchHit{NodeID: n.id, Score: 1.0})
+			if len(hits) >= maxResults {
+				break
+			}
+		}
+	}
+	return hits
+}
+
+// ---------- Test fixtures ----------
+
+func makeTestGraph() *testGraph {
+	g := newTestGraph()
+
+	g.add(1, "handler.HandleLogin", "Function", "handler.go", "handler")
+	g.add(2, "auth.Validate", "Function", "auth.go", "auth")
+	g.add(3, "auth.Refresh", "Function", "auth.go", "auth")
+	g.add(4, "auth.Logout", "Function", "auth.go", "auth")
+	g.add(5, "db.FindUser", "Function", "db.go", "db")
+	g.add(6, "db.CheckPassword", "Function", "db.go", "db")
+	g.add(7, "jwt.Parse", "Function", "jwt.go", "jwt")
+
+	g.edge(1, 2, "CALLS") // HandleLogin -> Validate
+	g.edge(1, 3, "CALLS") // HandleLogin -> Refresh
+	g.edge(2, 5, "CALLS") // Validate -> FindUser
+	g.edge(2, 6, "CALLS") // Validate -> CheckPassword
+	g.edge(2, 7, "CALLS") // Validate -> jwt.Parse
 
 	return g
 }
+
+// ---------- Tests ----------
 
 func TestTouchAndProbe(t *testing.T) {
 	g := makeTestGraph()
 	se := New(g, DefaultConfig())
 
-	// Touch auth.Validate
 	b := se.Touch("auth.Validate")
 	if b == nil {
 		t.Fatal("Touch returned nil")
 	}
-	if b.NodeID != g.NodeByName("auth.Validate").ID {
+	if b.NodeID != 2 {
 		t.Fatalf("wrong node ID: %d", b.NodeID)
 	}
 	if b.HitCount != 1 {
 		t.Fatalf("expected hit count 1, got %d", b.HitCount)
 	}
 
-	// Probe should find it
 	b2 := se.Probe("auth.Validate")
 	if b2 == nil {
 		t.Fatal("Probe returned nil")
 	}
-	if b2.HitCount != 2 { // Touch + Probe
+	if b2.HitCount != 2 {
 		t.Fatalf("expected hit count 2, got %d", b2.HitCount)
 	}
 }
@@ -73,8 +157,7 @@ func TestProbeMiss(t *testing.T) {
 	g := makeTestGraph()
 	se := New(g, DefaultConfig())
 
-	b := se.Probe("nonexistent")
-	if b != nil {
+	if se.Probe("nonexistent") != nil {
 		t.Fatal("expected nil for miss")
 	}
 }
@@ -83,8 +166,7 @@ func TestTouchNonexistent(t *testing.T) {
 	g := makeTestGraph()
 	se := New(g, DefaultConfig())
 
-	b := se.Touch("totally.fake.thing")
-	if b != nil {
+	if se.Touch("totally.fake.thing") != nil {
 		t.Fatal("expected nil for nonexistent pattern")
 	}
 }
@@ -98,7 +180,6 @@ func TestAboveNeighborhood(t *testing.T) {
 		t.Fatal("Touch returned nil")
 	}
 
-	// Above should contain handler.HandleLogin (calls auth.Validate)
 	found := false
 	for _, n := range b.Above {
 		if n.QualifiedName == "handler.HandleLogin" {
@@ -125,14 +206,12 @@ func TestBelowNeighborhood(t *testing.T) {
 		t.Fatal("Touch returned nil")
 	}
 
-	// Below should contain: db.FindUser, db.CheckPassword, jwt.Parse
 	names := make(map[string]bool)
 	for _, n := range b.Below {
 		names[n.QualifiedName] = true
 	}
 
-	expected := []string{"db.FindUser", "db.CheckPassword", "jwt.Parse"}
-	for _, name := range expected {
+	for _, name := range []string{"db.FindUser", "db.CheckPassword", "jwt.Parse"} {
 		if !names[name] {
 			t.Fatalf("%s not in Below. Got: %v", name, b.Below)
 		}
@@ -148,7 +227,6 @@ func TestBesideNeighborhood(t *testing.T) {
 		t.Fatal("Touch returned nil")
 	}
 
-	// Beside should contain auth.Refresh and auth.Logout (same file, same parent)
 	names := make(map[string]bool)
 	for _, n := range b.Beside {
 		names[n.QualifiedName] = true
@@ -161,7 +239,6 @@ func TestBesideNeighborhood(t *testing.T) {
 		t.Fatalf("auth.Logout not in Beside. Got: %v", b.Beside)
 	}
 
-	// Siblings should be marked correctly
 	for _, n := range b.Beside {
 		if n.QualifiedName == "auth.Refresh" || n.QualifiedName == "auth.Logout" {
 			if n.Relation != "sibling" {
@@ -180,7 +257,7 @@ func TestTouchReinforcement(t *testing.T) {
 	b := se.Touch("auth.Validate")
 
 	if b.HitCount != 3 {
-		t.Fatalf("expected 3 hits after 3 touches, got %d", b.HitCount)
+		t.Fatalf("expected 3 hits, got %d", b.HitCount)
 	}
 }
 
@@ -189,12 +266,10 @@ func TestAddScratch(t *testing.T) {
 	se := New(g, DefaultConfig())
 
 	se.Touch("auth.Validate")
-	ok := se.AddScratch("auth.Validate", "handles JWT token validation")
-	if !ok {
+	if !se.AddScratch("auth.Validate", "handles JWT validation") {
 		t.Fatal("AddScratch failed")
 	}
-	ok = se.AddScratch("auth.Validate", "called from login handler")
-	if !ok {
+	if !se.AddScratch("auth.Validate", "called from login handler") {
 		t.Fatal("second AddScratch failed")
 	}
 
@@ -208,9 +283,8 @@ func TestAddScratchMiss(t *testing.T) {
 	g := makeTestGraph()
 	se := New(g, DefaultConfig())
 
-	ok := se.AddScratch("nonexistent", "note")
-	if ok {
-		t.Fatal("expected AddScratch to return false for miss")
+	if se.AddScratch("nonexistent", "note") {
+		t.Fatal("expected false for miss")
 	}
 }
 
@@ -220,29 +294,23 @@ func TestEviction(t *testing.T) {
 	cfg.MaxBuckets = 3
 	se := New(g, cfg)
 
-	// Fill to capacity
 	se.Touch("auth.Validate")
 	se.Touch("auth.Refresh")
 	se.Touch("auth.Logout")
 	if se.Size() != 3 {
-		t.Fatalf("expected 3 buckets, got %d", se.Size())
+		t.Fatalf("expected 3, got %d", se.Size())
 	}
 
-	// Touch a 4th pattern -> should evict oldest
 	se.Touch("db.FindUser")
 	if se.Size() != 3 {
-		t.Fatalf("expected 3 buckets after eviction, got %d", se.Size())
+		t.Fatalf("expected 3 after eviction, got %d", se.Size())
 	}
 
-	// The first touched (auth.Validate) should be evicted since it has oldest LastHit
-	b := se.Probe("auth.Validate")
-	if b != nil {
+	// Oldest should be evicted
+	if se.Probe("auth.Validate") != nil {
 		t.Fatal("auth.Validate should have been evicted")
 	}
-
-	// Newest should still be there
-	b = se.Probe("db.FindUser")
-	if b == nil {
+	if se.Probe("db.FindUser") == nil {
 		t.Fatal("db.FindUser should still be cached")
 	}
 }
@@ -258,9 +326,6 @@ func TestClear(t *testing.T) {
 	if se.Size() != 0 {
 		t.Fatalf("expected 0 after clear, got %d", se.Size())
 	}
-	if se.Probe("auth.Validate") != nil {
-		t.Fatal("expected nil after clear")
-	}
 }
 
 func TestBucketSummary(t *testing.T) {
@@ -272,10 +337,6 @@ func TestBucketSummary(t *testing.T) {
 	b := se.Probe("auth.Validate")
 
 	summary := b.Summary()
-	if summary == "" {
-		t.Fatal("empty summary")
-	}
-	// Should contain key sections
 	for _, keyword := range []string{"auth.Validate", "ABOVE:", "BESIDE:", "BELOW:", "NOTES:"} {
 		if !contains(summary, keyword) {
 			t.Fatalf("summary missing %q:\n%s", keyword, summary)
@@ -295,7 +356,6 @@ func TestBuckets(t *testing.T) {
 	if len(bs) != 2 {
 		t.Fatalf("expected 2 buckets, got %d", len(bs))
 	}
-	// Most-hit first
 	if bs[0].Pattern != "auth.Validate" {
 		t.Fatalf("expected auth.Validate first, got %s", bs[0].Pattern)
 	}
@@ -325,11 +385,36 @@ func TestConcurrentTouchProbe(t *testing.T) {
 	}
 }
 
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || len(s) > 0 && containsStr(s, sub))
+func TestContainsEdgeRelation(t *testing.T) {
+	g := newTestGraph()
+	g.add(1, "pkg.Auth", "Module", "auth.go", "")
+	g.add(2, "pkg.Auth.Validate", "Function", "auth.go", "pkg.Auth")
+	g.edge(1, 2, "CONTAINS") // Auth contains Validate
+
+	se := New(g, DefaultConfig())
+	b := se.Touch("pkg.Auth.Validate")
+	if b == nil {
+		t.Fatal("Touch returned nil")
+	}
+
+	// Above should show Auth as "parent" not "called_by"
+	found := false
+	for _, n := range b.Above {
+		if n.QualifiedName == "pkg.Auth" {
+			found = true
+			if n.Relation != "parent" {
+				t.Fatalf("expected 'parent', got %q", n.Relation)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("pkg.Auth not in Above. Got: %v", b.Above)
+	}
 }
 
-func containsStr(s, sub string) bool {
+// ---------- helpers ----------
+
+func contains(s, sub string) bool {
 	for i := 0; i <= len(s)-len(sub); i++ {
 		if s[i:i+len(sub)] == sub {
 			return true

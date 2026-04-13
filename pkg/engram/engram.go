@@ -6,6 +6,10 @@
 // and below (callees, contained entities). Subsequent lookups return the
 // entire context in O(1) without BFS traversal.
 //
+// The engram is graph-agnostic: it operates on any data source that
+// implements the [GraphView] interface. This makes it usable as a
+// standalone library independent of any specific graph implementation.
+//
 // Inspired by DeepSeek Engram (O(1) conditional memory), neuroscience
 // engrams (memory traces with neighborhood linking), and CPU cache line
 // prefetching (spatial locality).
@@ -17,9 +21,61 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/vinq1911/go-figure-graph/pkg/graph"
 )
+
+// ---------- Graph interface (implement this to plug in any graph) ----------
+
+// NodeInfo is a minimal view of a graph node. The engram only needs these
+// fields to assemble neighborhoods. Callers provide this via [GraphView].
+type NodeInfo struct {
+	ID            uint32
+	QualifiedName string
+	Kind          string // e.g. "Function", "Class", "File" -- opaque to engram
+	FilePath      string
+	ParentName    string // parent scope name for sibling detection
+}
+
+// EdgeInfo is a minimal view of a directed graph edge.
+type EdgeInfo struct {
+	Source   uint32
+	Target   uint32
+	Kind     string // e.g. "CALLS", "CONTAINS" -- opaque to engram
+}
+
+// GraphView is the read-only interface the engram needs from any graph.
+// Implement this to connect the engram to your graph store.
+//
+// All methods must be safe for concurrent reads. The engram never writes
+// to the graph.
+type GraphView interface {
+	// NodeByName resolves a qualified name to a node, or returns nil.
+	NodeByName(qualifiedName string) *NodeInfo
+
+	// Node returns a node by ID, or nil.
+	Node(id uint32) *NodeInfo
+
+	// NodesByFile returns all node IDs in the given file.
+	NodesByFile(filePath string) []uint32
+
+	// ForwardEdges returns outgoing edges from a node.
+	ForwardEdges(id uint32) []EdgeInfo
+
+	// BackwardEdges returns incoming edges to a node.
+	BackwardEdges(id uint32) []EdgeInfo
+
+	// Search finds nodes whose name/qualified name matches the query.
+	// Returns (nodeID, score) pairs sorted by relevance.
+	// Used as fallback when NodeByName misses.
+	Search(query string, maxResults int) []SearchHit
+}
+
+// SearchHit is a search result from [GraphView.Search].
+type SearchHit struct {
+	NodeID uint32
+	Score  float32
+}
+
+// ---------- Config ----------
 
 // Config controls engram behavior.
 type Config struct {
@@ -28,6 +84,10 @@ type Config struct {
 	BesideLimit  int // max sibling nodes. Default: 10.
 	BelowDepth   int // how far down to pre-fetch callees. Default: 2.
 	MaxNeighbors int // max neighbors per direction. Default: 20.
+
+	// ContainsEdge is the edge kind string that represents structural
+	// containment (parent-child). Default: "CONTAINS".
+	ContainsEdge string
 }
 
 // DefaultConfig returns sensible defaults.
@@ -38,15 +98,18 @@ func DefaultConfig() Config {
 		BesideLimit:  10,
 		BelowDepth:   2,
 		MaxNeighbors: 20,
+		ContainsEdge: "CONTAINS",
 	}
 }
+
+// ---------- Core types ----------
 
 // Neighbor is a node in the tree neighborhood.
 type Neighbor struct {
 	NodeID        uint32
 	QualifiedName string
-	Kind          graph.NodeKind
-	Relation      string // "called_by", "calls", "sibling", "parent", "child"
+	Kind          string // node kind (opaque, from graph)
+	Relation      string // "called_by", "calls", "sibling", "cousin", "parent", "child"
 	Depth         int    // hops from the primary node
 }
 
@@ -63,20 +126,26 @@ type Bucket struct {
 	LastHit   int64      // unix nanoseconds
 }
 
-// ScratchEngram is a session-scoped O(1) pattern memory.
+// ---------- ScratchEngram ----------
+
+// ScratchEngram is a session-scoped O(1) pattern memory with pre-materialized
+// tree neighborhoods. Safe for concurrent use.
 type ScratchEngram struct {
 	mu      sync.RWMutex
-	buckets map[uint64]*Bucket // hash(pattern) -> bucket
-	order   []uint64           // insertion order for LRU eviction
-	graph   *graph.Graph
+	buckets map[uint64]*Bucket
+	order   []uint64
+	graph   GraphView
 	cfg     Config
 	seed    maphash.Seed
 }
 
-// New creates a scratch-engram backed by the given graph.
-func New(g *graph.Graph, cfg Config) *ScratchEngram {
+// New creates a scratch-engram backed by the given graph view.
+func New(g GraphView, cfg Config) *ScratchEngram {
 	if cfg.MaxBuckets == 0 {
 		cfg = DefaultConfig()
+	}
+	if cfg.ContainsEdge == "" {
+		cfg.ContainsEdge = "CONTAINS"
 	}
 	return &ScratchEngram{
 		buckets: make(map[uint64]*Bucket, cfg.MaxBuckets),
@@ -96,7 +165,7 @@ func (se *ScratchEngram) hash(pattern string) uint64 {
 
 // Touch records a pattern and pre-assembles its tree neighborhood.
 // If already cached, increments hit count and returns existing bucket.
-// The pattern can be a qualified name, file path, or code snippet.
+// Returns nil if the pattern cannot be resolved to a graph node.
 func (se *ScratchEngram) Touch(pattern string) *Bucket {
 	key := se.hash(pattern)
 	now := time.Now().UnixNano()
@@ -111,15 +180,15 @@ func (se *ScratchEngram) Touch(pattern string) *Bucket {
 		return b
 	}
 
-	// Cache miss: resolve node, assemble neighborhood
+	// Cache miss: resolve node
 	node := se.graph.NodeByName(pattern)
 	if node == nil {
-		// Try keyword match as fallback
-		results := se.graph.KeywordSearch(pattern, 1)
-		if len(results) == 0 {
+		// Fallback: search
+		hits := se.graph.Search(pattern, 1)
+		if len(hits) == 0 {
 			return nil
 		}
-		node = se.graph.Node(results[0].NodeID)
+		node = se.graph.Node(hits[0].NodeID)
 		if node == nil {
 			return nil
 		}
@@ -133,7 +202,7 @@ func (se *ScratchEngram) Touch(pattern string) *Bucket {
 		HitCount:  1,
 	}
 
-	// Assemble neighborhood (read lock already held via graph's internal lock)
+	// Assemble neighborhood
 	b.Above = se.assembleAbove(node)
 	b.Beside = se.assembleBeside(node)
 	b.Below = se.assembleBelow(node)
@@ -161,7 +230,6 @@ func (se *ScratchEngram) Probe(pattern string) *Bucket {
 		return nil
 	}
 
-	// Reinforce on read (upgrade to write lock briefly)
 	se.mu.Lock()
 	b.HitCount++
 	b.LastHit = now
@@ -217,10 +285,9 @@ func (se *ScratchEngram) Buckets() []*Bucket {
 
 // ---------- Neighborhood Assembly ----------
 
-func (se *ScratchEngram) assembleAbove(node *graph.Node) []Neighbor {
+func (se *ScratchEngram) assembleAbove(node *NodeInfo) []Neighbor {
 	var result []Neighbor
 
-	// Callers (backward CALLS edges), BFS up to AboveDepth
 	type entry struct {
 		id    uint32
 		depth int
@@ -247,7 +314,7 @@ func (se *ScratchEngram) assembleAbove(node *graph.Node) []Neighbor {
 			}
 
 			rel := "called_by"
-			if e.Kind == graph.EdgeContains {
+			if e.Kind == se.cfg.ContainsEdge {
 				rel = "parent"
 			}
 
@@ -265,10 +332,9 @@ func (se *ScratchEngram) assembleAbove(node *graph.Node) []Neighbor {
 	return result
 }
 
-func (se *ScratchEngram) assembleBeside(node *graph.Node) []Neighbor {
+func (se *ScratchEngram) assembleBeside(node *NodeInfo) []Neighbor {
 	var result []Neighbor
 
-	// Siblings: same file + same parent
 	fileNodes := se.graph.NodesByFile(node.FilePath)
 	for _, id := range fileNodes {
 		if id == node.ID {
@@ -281,12 +347,10 @@ func (se *ScratchEngram) assembleBeside(node *graph.Node) []Neighbor {
 		if sibling == nil {
 			continue
 		}
-		// Same parent = true sibling; same file but different parent = cousin
 		rel := "cousin"
 		if sibling.ParentName == node.ParentName && node.ParentName != "" {
 			rel = "sibling"
 		}
-		// Prefer siblings over cousins
 		if rel == "sibling" || len(result) < se.cfg.BesideLimit {
 			result = append(result, Neighbor{
 				NodeID:        sibling.ID,
@@ -298,7 +362,6 @@ func (se *ScratchEngram) assembleBeside(node *graph.Node) []Neighbor {
 		}
 	}
 
-	// Sort: siblings first, then cousins
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Relation != result[j].Relation {
 			return result[i].Relation == "sibling"
@@ -312,10 +375,9 @@ func (se *ScratchEngram) assembleBeside(node *graph.Node) []Neighbor {
 	return result
 }
 
-func (se *ScratchEngram) assembleBelow(node *graph.Node) []Neighbor {
+func (se *ScratchEngram) assembleBelow(node *NodeInfo) []Neighbor {
 	var result []Neighbor
 
-	// Callees (forward CALLS edges), BFS down to BelowDepth
 	type entry struct {
 		id    uint32
 		depth int
@@ -342,7 +404,7 @@ func (se *ScratchEngram) assembleBelow(node *graph.Node) []Neighbor {
 			}
 
 			rel := "calls"
-			if e.Kind == graph.EdgeContains {
+			if e.Kind == se.cfg.ContainsEdge {
 				rel = "child"
 			}
 
@@ -367,7 +429,6 @@ func (se *ScratchEngram) evictIfNeeded() {
 		return
 	}
 
-	// Find least-recently-hit bucket
 	var oldestKey uint64
 	var oldestHit int64 = 1<<63 - 1
 
@@ -380,7 +441,6 @@ func (se *ScratchEngram) evictIfNeeded() {
 
 	delete(se.buckets, oldestKey)
 
-	// Remove from order slice
 	for i, k := range se.order {
 		if k == oldestKey {
 			se.order = append(se.order[:i], se.order[i+1:]...)
@@ -397,7 +457,7 @@ func (b *Bucket) Summary() string {
 
 	sb.WriteString(b.Pattern)
 	sb.WriteString(" [hits:")
-	sb.WriteString(itoa(int(b.HitCount)))
+	sb.WriteString(uitoa(b.HitCount))
 	sb.WriteString("]\n")
 
 	if len(b.Above) > 0 {
@@ -448,11 +508,11 @@ func (b *Bucket) Summary() string {
 	return sb.String()
 }
 
-func itoa(n int) string {
+func uitoa(n uint32) string {
 	if n == 0 {
 		return "0"
 	}
-	var buf [20]byte
+	var buf [10]byte
 	i := len(buf)
 	for n > 0 {
 		i--

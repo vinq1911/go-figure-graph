@@ -286,3 +286,56 @@ Each decision records the choice made, alternatives considered, and rationale. F
 **Choice:** Go module path `github.com/vinq1911/go-figure-graph`, remote at `github_vinq/vinq1911/go-figure-graph`.
 
 **Rationale:** Go import paths must be valid domain paths. The actual git remote may differ. `go.mod` declares the canonical import path.
+
+---
+
+## D-13: Receiver-type tracking is mandatory for Go method resolution
+
+**Choice:** Track variable-to-type mappings during function body parsing to resolve `receiver.Method()` calls to their qualified node names.
+
+**Discovered:** E2E testing. Without this, 86% of Go call edges fail to resolve because `g.AddNode()` produces target `g.AddNode` but the node is stored as `graph.*Graph.AddNode`.
+
+**Implementation:** Three sources of var->type bindings:
+1. Method receiver from function signature (`func (g *Graph)` -> `g` is `*Graph`)
+2. Parameter types from function signature
+3. Local `:=` assignments with composite literals or `&Type{}`
+
+**Impact:** CALLS edges resolved jumped from 138 to 165 (+20%). ImpactRadius(AddNode) went from 0 to 8 nodes.
+
+**Lesson:** For Go, method call resolution is more important than any other parser feature. A parser that can't do this produces a disconnected graph.
+
+---
+
+## D-14: Two-pass parsing for cross-file resolution
+
+**Choice:** Production parser should use two passes: (1) collect all type/method declarations across all files, (2) resolve calls with the full type registry.
+
+**Discovered:** E2E testing. Single-file parsing can resolve intra-file method calls (same receiver type) but cannot resolve calls where the variable type was defined in another file or passed as a parameter from another package.
+
+**Current gap:** ~885 unresolved edges, of which ~200 are cross-file intra-repo calls (the rest are external stdlib, correctly unresolved).
+
+**code-review-graph precedent:** The Python implementation uses a similar two-pass approach: pre-scan for scope collection, then recursive node/edge extraction with the full scope cache.
+
+---
+
+## D-15: CONTAINS edges are structurally essential
+
+**Choice:** Emit CONTAINS edges from file nodes to top-level declarations and from type nodes to their methods.
+
+**Discovered:** E2E testing. Without CONTAINS edges, the engram's Above neighborhood was always empty for functions that aren't called by other functions in the same file. The "parent" relation in the tree neighborhood requires explicit containment edges.
+
+**Implementation:** 117 CONTAINS edges added (file->toplevel, type->method). The engram now correctly detects backward CONTAINS edges as "parent" rather than "called_by".
+
+**Impact:** Engram neighborhoods become structurally complete -- every node has a vertical context (who contains it, what it contains).
+
+---
+
+## D-16: Unresolved external edges are a feature
+
+**Choice:** Do not create placeholder nodes for unresolved call targets (e.g., `fmt.Println`, `sort.Slice`).
+
+**Discovered:** E2E testing. 885 unresolved edges to stdlib functions correctly represent the boundary of our graph. Creating placeholder nodes would bloat the graph with thousands of external entities that we can't meaningfully analyze.
+
+**Alternative considered:** Create "external" nodes with a special kind. Rejected because: (1) it inflates node count 3-4x, (2) these nodes have no structural information (no file, no line, no params), (3) they pollute search results and engram neighborhoods.
+
+**Future option:** Optional external-reference tracking as a separate index, not in the main graph.

@@ -20,8 +20,37 @@ import (
 type ParseResult struct {
 	FilePath  string
 	Nodes     []graph.Node
-	Edges     []graph.Edge
-	callEdges []callEdge // deferred resolution: source/target by qualified name
+	callEdges []callEdge
+	// Scope: tracks variable -> type mappings for call resolution
+	// Built during function body parsing.
+	varTypes map[string]string // var name -> type qualified name (e.g. "g" -> "graph.*Graph")
+}
+
+type callEdge struct {
+	sourceName string
+	targetName string
+	kind       graph.EdgeKind
+}
+
+// fileScope tracks declarations within a file for cross-reference.
+type fileScope struct {
+	pkg       string
+	filePath  string
+	types     map[string]string // short type name -> qualified (e.g. "Graph" -> "graph.Graph")
+	funcs     map[string]string // short func name -> qualified
+	imports   map[string]string // import alias/last-segment -> full import path
+	receivers map[string]string // method qualified name -> receiver type qualified name
+}
+
+func newFileScope(pkg, filePath string) *fileScope {
+	return &fileScope{
+		pkg:       pkg,
+		filePath:  filePath,
+		types:     make(map[string]string),
+		funcs:     make(map[string]string),
+		imports:   make(map[string]string),
+		receivers: make(map[string]string),
+	}
 }
 
 // ParseGoFile extracts structural entities and call relationships from
@@ -39,28 +68,27 @@ func ParseGoFile(filePath string) (*ParseResult, error) {
 		pkg = f.Name.Name
 	}
 
+	scope := newFileScope(pkg, filePath)
+
 	// File node
+	fileQual := filePath
 	result.Nodes = append(result.Nodes, graph.Node{
-		QualifiedName: filePath,
+		QualifiedName: fileQual,
 		Name:          filepath.Base(filePath),
 		Kind:          graph.KindFile,
 		FilePath:      filePath,
 		Language:      "go",
 	})
 
-	// Walk declarations
-	for _, decl := range f.Decls {
-		switch d := decl.(type) {
-		case *ast.FuncDecl:
-			result.extractFunc(d, fset, pkg, filePath)
-		case *ast.GenDecl:
-			result.extractGenDecl(d, fset, pkg, filePath)
-		}
-	}
-
-	// Walk imports
+	// Pass 1: Collect imports
 	for _, imp := range f.Imports {
 		path := strings.Trim(imp.Path.Value, `"`)
+		alias := filepath.Base(path)
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		}
+		scope.imports[alias] = path
+
 		result.Nodes = append(result.Nodes, graph.Node{
 			QualifiedName: "import:" + path,
 			Name:          filepath.Base(path),
@@ -68,24 +96,88 @@ func ParseGoFile(filePath string) (*ParseResult, error) {
 			FilePath:      filePath,
 			Language:      "go",
 		})
+
+		// IMPORTS_FROM edge: file -> import
+		result.callEdges = append(result.callEdges, callEdge{
+			sourceName: fileQual,
+			targetName: "import:" + path,
+			kind:       graph.EdgeImportsFrom,
+		})
+	}
+
+	// Pass 2: Collect type names (needed for method resolution)
+	for _, decl := range f.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok {
+					qual := pkg + "." + ts.Name.Name
+					scope.types[ts.Name.Name] = qual
+				}
+			}
+		}
+	}
+
+	// Pass 3: Extract all declarations
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			result.extractFunc(d, fset, scope)
+		case *ast.GenDecl:
+			result.extractGenDecl(d, fset, scope)
+		}
+	}
+
+	// Pass 4: CONTAINS edges -- file contains top-level decls
+	for _, n := range result.Nodes {
+		if n.FilePath == filePath && n.QualifiedName != fileQual && n.ParentName == pkg {
+			result.callEdges = append(result.callEdges, callEdge{
+				sourceName: fileQual,
+				targetName: n.QualifiedName,
+				kind:       graph.EdgeContains,
+			})
+		}
 	}
 
 	return result, nil
 }
 
-func (r *ParseResult) extractFunc(d *ast.FuncDecl, fset *token.FileSet, pkg, filePath string) {
+func (r *ParseResult) extractFunc(d *ast.FuncDecl, fset *token.FileSet, scope *fileScope) {
 	name := d.Name.Name
-	parent := pkg
+	parent := scope.pkg
+	recvTypeQual := "" // e.g. "graph.*Graph"
 
 	// Method receiver
 	if d.Recv != nil && len(d.Recv.List) > 0 {
-		recvType := exprName(d.Recv.List[0].Type)
-		if recvType != "" {
-			parent = pkg + "." + recvType
+		recvExpr := d.Recv.List[0].Type
+		recvTypeName := baseTypeName(recvExpr) // strips * -> "Graph"
+		recvTypeRaw := exprName(recvExpr)      // preserves * -> "*Graph"
+
+		if qual, ok := scope.types[recvTypeName]; ok {
+			// parent = "graph.*Graph" or "graph.Graph"
+			if strings.HasPrefix(recvTypeRaw, "*") {
+				parent = scope.pkg + ".*" + recvTypeName
+			} else {
+				parent = qual
+			}
+			recvTypeQual = parent
+		} else {
+			parent = scope.pkg + "." + recvTypeRaw
+			recvTypeQual = parent
 		}
 	}
 
 	qualName := parent + "." + name
+
+	// Track receiver for method resolution
+	if recvTypeQual != "" {
+		scope.receivers[qualName] = recvTypeQual
+		// CONTAINS edge: type contains method
+		r.callEdges = append(r.callEdges, callEdge{
+			sourceName: recvTypeQual,
+			targetName: qualName,
+			kind:       graph.EdgeContains,
+		})
+	}
 
 	// Params
 	var params []string
@@ -105,8 +197,8 @@ func (r *ParseResult) extractFunc(d *ast.FuncDecl, fset *token.FileSet, pkg, fil
 	var retType string
 	if d.Type.Results != nil {
 		var rets []string
-		for _, r := range d.Type.Results.List {
-			rets = append(rets, exprName(r.Type))
+		for _, ret := range d.Type.Results.List {
+			rets = append(rets, exprName(ret.Type))
 		}
 		retType = strings.Join(rets, ", ")
 	}
@@ -124,7 +216,7 @@ func (r *ParseResult) extractFunc(d *ast.FuncDecl, fset *token.FileSet, pkg, fil
 		QualifiedName: qualName,
 		Name:          name,
 		Kind:          kind,
-		FilePath:      filePath,
+		FilePath:      scope.filePath,
 		LineStart:     pos.Line,
 		LineEnd:       end.Line,
 		Language:      "go",
@@ -134,14 +226,45 @@ func (r *ParseResult) extractFunc(d *ast.FuncDecl, fset *token.FileSet, pkg, fil
 		IsTest:        isTest,
 	}
 	r.Nodes = append(r.Nodes, node)
+	scope.funcs[name] = qualName
 
 	// Extract calls from function body
 	if d.Body != nil {
-		r.extractCalls(d.Body, qualName, pkg, filePath)
+		// Build var->type map for this function body
+		varTypes := make(map[string]string)
+
+		// Receiver variable
+		if d.Recv != nil && len(d.Recv.List) > 0 {
+			for _, recvName := range d.Recv.List[0].Names {
+				varTypes[recvName.Name] = recvTypeQual
+			}
+		}
+
+		// Parameters with known types
+		if d.Type.Params != nil {
+			for _, p := range d.Type.Params.List {
+				typeName := baseTypeName(p.Type)
+				typeQual := ""
+				if q, ok := scope.types[typeName]; ok {
+					if strings.HasPrefix(exprName(p.Type), "*") {
+						typeQual = scope.pkg + ".*" + typeName
+					} else {
+						typeQual = q
+					}
+				}
+				if typeQual != "" {
+					for _, n := range p.Names {
+						varTypes[n.Name] = typeQual
+					}
+				}
+			}
+		}
+
+		r.extractCalls(d.Body, qualName, scope, varTypes)
 	}
 }
 
-func (r *ParseResult) extractGenDecl(d *ast.GenDecl, fset *token.FileSet, pkg, filePath string) {
+func (r *ParseResult) extractGenDecl(d *ast.GenDecl, fset *token.FileSet, scope *fileScope) {
 	for _, spec := range d.Specs {
 		switch s := spec.(type) {
 		case *ast.TypeSpec:
@@ -157,14 +280,14 @@ func (r *ParseResult) extractGenDecl(d *ast.GenDecl, fset *token.FileSet, pkg, f
 			}
 
 			r.Nodes = append(r.Nodes, graph.Node{
-				QualifiedName: pkg + "." + s.Name.Name,
+				QualifiedName: scope.pkg + "." + s.Name.Name,
 				Name:          s.Name.Name,
 				Kind:          kind,
-				FilePath:      filePath,
+				FilePath:      scope.filePath,
 				LineStart:     pos.Line,
 				LineEnd:       end.Line,
 				Language:      "go",
-				ParentName:    pkg,
+				ParentName:    scope.pkg,
 			})
 
 		case *ast.ValueSpec:
@@ -175,62 +298,90 @@ func (r *ParseResult) extractGenDecl(d *ast.GenDecl, fset *token.FileSet, pkg, f
 					kind = graph.KindConstant
 				}
 				r.Nodes = append(r.Nodes, graph.Node{
-					QualifiedName: pkg + "." + name.Name,
+					QualifiedName: scope.pkg + "." + name.Name,
 					Name:          name.Name,
 					Kind:          kind,
-					FilePath:      filePath,
+					FilePath:      scope.filePath,
 					LineStart:     pos.Line,
 					LineEnd:       pos.Line,
 					Language:      "go",
-					ParentName:    pkg,
+					ParentName:    scope.pkg,
 				})
 			}
 		}
 	}
 }
 
-func (r *ParseResult) extractCalls(body *ast.BlockStmt, callerQual, pkg, filePath string) {
+func (r *ParseResult) extractCalls(body *ast.BlockStmt, callerQual string, scope *fileScope, varTypes map[string]string) {
+	// Also scan for short var declarations (:=) to track local types
 	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-
-		targetName := ""
-		switch fn := call.Fun.(type) {
-		case *ast.Ident:
-			// Local function call: resolve to same package
-			targetName = pkg + "." + fn.Name
-		case *ast.SelectorExpr:
-			// pkg.Func or receiver.Method
-			if ident, ok := fn.X.(*ast.Ident); ok {
-				targetName = ident.Name + "." + fn.Sel.Name
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			// Track var := expr type assignments for composite literals and function returns
+			if stmt.Tok.String() == ":=" {
+				for i, lhs := range stmt.Lhs {
+					if ident, ok := lhs.(*ast.Ident); ok && i < len(stmt.Rhs) {
+						if compLit, ok := stmt.Rhs[i].(*ast.CompositeLit); ok {
+							typeName := baseTypeName(compLit.Type)
+							if q, ok := scope.types[typeName]; ok {
+								ptrPrefix := ""
+								if un, ok := stmt.Rhs[i].(*ast.UnaryExpr); ok && un.Op.String() == "&" {
+									ptrPrefix = "*"
+								}
+								_ = ptrPrefix
+								varTypes[ident.Name] = q
+							}
+						}
+						if un, ok := stmt.Rhs[i].(*ast.UnaryExpr); ok && un.Op.String() == "&" {
+							if compLit, ok := un.X.(*ast.CompositeLit); ok {
+								typeName := baseTypeName(compLit.Type)
+								if q, ok := scope.types[typeName]; ok {
+									varTypes[ident.Name] = scope.pkg + ".*" + typeName
+									_ = q
+								}
+							}
+						}
+					}
+				}
 			}
-		}
+		case *ast.CallExpr:
+			targetName := ""
 
-		if targetName != "" {
-			r.Edges = append(r.Edges, graph.Edge{
-				// Source/Target are placeholder node IDs (0).
-				// They get resolved by qualified name in the graph builder.
-				Kind: graph.EdgeCalls,
-			})
-			// Store as temporary edge with names (resolved later)
-			r.Edges[len(r.Edges)-1] = graph.Edge{
-				Kind: graph.EdgeCalls,
+			switch fn := stmt.Fun.(type) {
+			case *ast.Ident:
+				// Local function call: e.g. removeNodeLocked(id)
+				// Try same-package resolution
+				if q, ok := scope.funcs[fn.Name]; ok {
+					targetName = q
+				} else {
+					targetName = scope.pkg + "." + fn.Name
+				}
+
+			case *ast.SelectorExpr:
+				if ident, ok := fn.X.(*ast.Ident); ok {
+					// Case 1: receiver.Method() -- e.g. g.AddNode(), se.assembleAbove()
+					if recvType, ok := varTypes[ident.Name]; ok {
+						targetName = recvType + "." + fn.Sel.Name
+					} else if _, ok := scope.imports[ident.Name]; ok {
+						// Case 2: import.Func() -- e.g. fmt.Println(), sort.Slice()
+						targetName = ident.Name + "." + fn.Sel.Name
+					} else {
+						// Case 3: unknown receiver -- best-effort
+						targetName = ident.Name + "." + fn.Sel.Name
+					}
+				}
 			}
-			// We need a way to store source/target names. Use a parallel slice.
-			r.callEdges = append(r.callEdges, callEdge{
-				sourceName: callerQual,
-				targetName: targetName,
-			})
+
+			if targetName != "" {
+				r.callEdges = append(r.callEdges, callEdge{
+					sourceName: callerQual,
+					targetName: targetName,
+					kind:       graph.EdgeCalls,
+				})
+			}
 		}
 		return true
 	})
-}
-
-type callEdge struct {
-	sourceName string
-	targetName string
 }
 
 // ParseGoDir parses all .go files in a directory tree and builds a graph.
@@ -242,11 +393,11 @@ func ParseGoDir(root string, g *graph.Graph) (ParseStats, error) {
 
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // skip errors
+			return nil
 		}
 		if info.IsDir() {
 			base := filepath.Base(path)
-			if base == ".git" || base == "vendor" || base == "node_modules" {
+			if base == ".git" || base == "vendor" || base == "node_modules" || base == ".claude" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -254,7 +405,6 @@ func ParseGoDir(root string, g *graph.Graph) (ParseStats, error) {
 		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
-		// Make path relative to root
 		relPath, _ := filepath.Rel(root, path)
 
 		result, err := ParseGoFile(path)
@@ -269,6 +419,15 @@ func ParseGoDir(root string, g *graph.Graph) (ParseStats, error) {
 			}
 			if result.Nodes[i].QualifiedName == path {
 				result.Nodes[i].QualifiedName = relPath
+			}
+		}
+		// Fix call edges referencing absolute file paths
+		for i := range result.callEdges {
+			if result.callEdges[i].sourceName == path {
+				result.callEdges[i].sourceName = relPath
+			}
+			if result.callEdges[i].targetName == path {
+				result.callEdges[i].targetName = relPath
 			}
 		}
 		result.FilePath = relPath
@@ -289,7 +448,7 @@ func ParseGoDir(root string, g *graph.Graph) (ParseStats, error) {
 		}
 	}
 
-	// Phase 2: Resolve and insert call edges
+	// Phase 2: Resolve and insert edges
 	for _, ce := range allCallEdges {
 		srcNode := g.NodeByName(ce.sourceName)
 		tgtNode := g.NodeByName(ce.targetName)
@@ -297,7 +456,7 @@ func ParseGoDir(root string, g *graph.Graph) (ParseStats, error) {
 			g.AddEdge(graph.Edge{
 				Source: srcNode.ID,
 				Target: tgtNode.ID,
-				Kind:   graph.EdgeCalls,
+				Kind:   ce.kind,
 			})
 			stats.EdgesCreated++
 		} else {
@@ -315,6 +474,22 @@ type ParseStats struct {
 	NodesCreated    int
 	EdgesCreated    int
 	EdgesUnresolved int
+}
+
+// baseTypeName strips pointer/slice wrappers to get the base type name.
+func baseTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.StarExpr:
+		return baseTypeName(t.X)
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	case *ast.ArrayType:
+		return baseTypeName(t.Elt)
+	default:
+		return ""
+	}
 }
 
 // exprName extracts a human-readable type name from an AST expression.

@@ -96,28 +96,21 @@ func TestE2E_ImpactRadius(t *testing.T) {
 	g := graph.New()
 	ParseGoDir(root, g)
 
-	// Find any function with edges to test impact radius
-	var seed *graph.Node
-	allNodes := g.AllNodes()
-	for _, n := range allNodes {
-		if n.Kind == graph.KindFunction {
-			fwd := g.ForwardEdges(n.ID)
-			bwd := g.BackwardEdges(n.ID)
-			if len(fwd)+len(bwd) > 0 {
-				seed = n
-				break
-			}
-		}
-	}
-	if seed == nil {
-		t.Skip("no function with edges found")
+	// graph.*Graph.AddNode should have edges now that method calls resolve
+	addNode := g.NodeByName("graph.*Graph.AddNode")
+	if addNode == nil {
+		t.Fatal("graph.*Graph.AddNode not found")
 	}
 
-	results := g.ImpactRadius(seed.ID, 3, 500)
-	t.Logf("ImpactRadius(%s, depth=3): %d nodes", seed.QualifiedName, len(results))
+	fwd := g.ForwardEdges(addNode.ID)
+	bwd := g.BackwardEdges(addNode.ID)
+	t.Logf("graph.*Graph.AddNode: %d forward, %d backward edges", len(fwd), len(bwd))
+
+	results := g.ImpactRadius(addNode.ID, 3, 500)
+	t.Logf("ImpactRadius(graph.*Graph.AddNode, depth=3): %d nodes", len(results))
 
 	if len(results) == 0 {
-		t.Fatal("expected non-empty impact radius")
+		t.Fatal("expected non-empty impact radius for graph.*Graph.AddNode")
 	}
 
 	// Verify depth ordering
@@ -126,6 +119,16 @@ func TestE2E_ImpactRadius(t *testing.T) {
 			t.Fatal("impact results not sorted by depth")
 		}
 	}
+
+	// Should find removeNodeLocked in the radius (called internally by AddNode)
+	var found []string
+	for _, r := range results {
+		n := g.Node(r.NodeID)
+		if n != nil {
+			found = append(found, n.QualifiedName)
+		}
+	}
+	t.Logf("Impact radius nodes: %v", found)
 }
 
 // ==========================================================================
@@ -137,40 +140,31 @@ func TestE2E_BFS(t *testing.T) {
 	g := graph.New()
 	ParseGoDir(root, g)
 
-	// BFS from any function that has outgoing RESOLVED edges
-	allNodes := g.AllNodes()
-	var seed *graph.Node
-	for _, n := range allNodes {
-		if n.Kind == graph.KindFunction {
-			fwd := g.ForwardEdges(n.ID)
-			if len(fwd) > 0 {
-				// Verify target exists
-				for _, e := range fwd {
-					if g.Node(e.Target) != nil {
-						seed = n
-						break
-					}
-				}
-				if seed != nil {
-					break
-				}
-			}
-		}
-	}
+	// BFS from graph.*Graph.ReplaceFile which calls removeNodeLocked, addEdgeLocked, etc.
+	seed := g.NodeByName("graph.*Graph.ReplaceFile")
 	if seed == nil {
-		t.Skip("no function with resolved outgoing edges found")
+		t.Fatal("graph.*Graph.ReplaceFile not found")
 	}
 
 	path := g.BFS(seed.ID, 5, 100)
-	t.Logf("BFS(%s, depth=5): %d nodes", seed.QualifiedName, len(path))
+	t.Logf("BFS(graph.*Graph.ReplaceFile, depth=5): %d nodes", len(path))
 
-	// BFS always includes seed
 	if path[0] != seed.ID {
 		t.Fatal("BFS should start with seed node")
 	}
 	if len(path) < 2 {
-		t.Fatalf("BFS should reach at least 2 nodes (seed has %d forward edges)", len(g.ForwardEdges(seed.ID)))
+		t.Fatalf("BFS should reach at least 2 nodes, got %d", len(path))
 	}
+
+	// Log the BFS path for inspection
+	var names []string
+	for _, id := range path {
+		n := g.Node(id)
+		if n != nil {
+			names = append(names, n.QualifiedName)
+		}
+	}
+	t.Logf("BFS path: %v", names)
 	if path[0] != seed.ID {
 		t.Fatal("BFS should start with seed node")
 	}

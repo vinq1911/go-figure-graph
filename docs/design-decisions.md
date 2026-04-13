@@ -138,29 +138,69 @@ Each decision records the choice made, alternatives considered, and rationale. F
 - Graph excels at: impact radius, execution flows, dependency chains, exact lookups
 - Semantic field excels at: partial-cue recall, "find something like X", fuzzy context
 - Combined: "find auth-related functions" (field probe) then "what do they call?" (graph traversal)
-- Cost is manageable: graph insert is O(1) SQLite write, field insert is O(log n) HNSW
+- Cost is manageable: graph insert is O(1) map write, field insert is O(log n) HNSW
 
 **Risk:** Keeping both in sync on updates. Mitigated by atomic update functions that write to both stores in a single operation.
 
 ---
 
-## D-07: tree-sitter for multi-language parsing
+## D-07: Pure Go per-language parsers (revised from tree-sitter)
 
-**Choice:** Use tree-sitter via CGo bindings for AST extraction, same as code-review-graph.
+**Choice:** Use stdlib `go/ast` for Go and lightweight regex+heuristic extractors for other languages. Zero CGo.
+
+**Alternatives considered:**
+- (a) tree-sitter via CGo (what code-review-graph uses)
+- (b) tree-sitter via WASM (wazero runtime, pure Go, ~5-10x slower)
+- (c) LSP integration (heavy, requires running language servers)
+- (d) Per-language parsers: `go/ast` for Go, regex extractors for others
+
+**Why not tree-sitter (a):**
+- CGo adds build complexity, breaks easy cross-compilation
+- We already dropped SQLite CGo -- adding it back for tree-sitter defeats the purpose
+- We don't need full AST: just ~10 entity types per language (functions, classes, imports, calls)
+
+**Why not WASM (b):**
+- 5-10x slower than native for the same result
+- Adds wazero dependency and WASM grammar blobs
+
+**Why per-language (d):**
+- Go: `go/ast` + `go/parser` from stdlib -- perfect, battle-tested, zero deps
+- Python: regex for `def`, `class`, `import`, indentation-based scope
+- TypeScript/JavaScript: regex for `function`, `class`, `import/export`, brace scope
+- Java/C/Rust: similar structural regex extractors
+- The subset we need (entity boundaries + call sites) is well-suited to pattern matching
+- Fast, pure Go, trivial cross-compilation
+- Each extractor is ~200-400 lines, easy to test and maintain
+
+**Risk:** Regex extractors won't handle edge cases as well as full AST parsing. Mitigated by: (1) we only need structural extraction, not type inference; (2) Go is our primary target and `go/ast` is perfect; (3) other languages are best-effort and degrade gracefully.
+
+---
+
+## D-07b: Scratch-engram contextual memory layer
+
+**Choice:** Add a scratch-engram layer that pre-materializes tree neighborhoods around hot code patterns for O(1) context retrieval.
 
 **Alternatives:**
-- (a) Language-specific parsers (go/ast, babel, etc.)
-- (b) LSP integration
-- (c) tree-sitter
+- (a) No engram, rely on graph BFS + InsaneSearch for all queries
+- (b) Flat hash table of patterns (DeepSeek Engram style)
+- (c) Scratch-engram with above/beside/below tree neighborhoods
 
-**Rationale:**
-- Single parser engine for 19+ languages
-- Robust error recovery (handles malformed/partial code)
-- Consistent AST structure across languages
-- Fast incremental parsing (re-parse only changed regions)
-- code-review-graph validated the approach and identified the right AST queries
+**Why not flat hash (b):**
+- Stores the pattern but not its context -- still need BFS to find callers/callees
+- Misses the key insight: when you touch one entity, you almost always need its neighborhood
 
-**Risk:** CGo adds build complexity (needs C compiler). Acceptable tradeoff for parser quality.
+**Why scratch-engram (c):**
+- Pre-assembles the tree neighborhood on first touch: above (callers, parent scope), beside (siblings in same scope), below (callees, contained entities)
+- O(1) retrieval of entire context window -- no BFS, no probe
+- Session-scoped working memory: builds up as developer works, discards/decays after
+- Like CPU cache lines: don't cache one byte, cache the surrounding 64
+- Dramatically reduces repeated BFS traversals during interactive sessions
+- Complements InsaneSearch (fuzzy) and graph (structural) with exact pattern recall
+
+**Inspired by:**
+- DeepSeek Engram (O(1) hash-based conditional memory)
+- Neuroscience engrams (memory traces with automatic neighborhood linking)
+- CPU cache line prefetching (spatial locality)
 
 ---
 

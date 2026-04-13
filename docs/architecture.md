@@ -2,7 +2,34 @@
 
 ## Overview
 
-go-figure-graph is a four-layer system that combines structural code analysis, associative semantic memory, hierarchical organization, and high-performance IPC into a unified memory substrate for AI coding assistants.
+go-figure-graph is a five-layer system that combines structural code analysis, scratch-engram pattern memory, associative semantic memory, hierarchical organization, and high-performance IPC into a unified memory substrate for AI coding assistants.
+
+The query pipeline is a cascading fallthrough -- fastest/most-exact first:
+
+```
+Query arrives
+    │
+    ▼
+┌──────────────────────────┐
+│  Scratch-Engram  O(1)    │  exact pattern hit? → return pre-assembled
+│  Hash table of tree      │  neighborhood (above/beside/below)
+│  neighborhoods           │
+└──────────┬───────────────┘
+           │ miss
+           ▼
+┌──────────────────────────┐
+│  Semantic Field  O(log n)│  FHRR partial-cue probe
+│  InsaneSearch HNSW       │  fuzzy associative match
+└──────────┬───────────────┘
+           │ need structure
+           ▼
+┌──────────────────────────┐
+│  Graph Store  O(1)/hop   │  BFS on adjacency lists
+│  Adjacency lists + maps  │  impact radius, flows
+└──────────────────────────┘
+```
+
+Full system architecture:
 
 ```
                     ┌─────────────────────┐
@@ -17,39 +44,46 @@ go-figure-graph is a four-layer system that combines structural code analysis, a
                     │  Session state      │
                     └─────────┬───────────┘
                               │
-          ┌───────────────────┼───────────────────┐
-          │                   │                   │
-┌─────────▼─────────┐ ┌──────▼──────┐ ┌─────────▼─────────┐
-│  Palace Layer      │ │ Graph Layer │ │  Temporal Layer    │
-│                    │ │             │ │                    │
-│  Wings (projects)  │ │ SQLite      │ │  Validity windows  │
-│  Rooms (modules)   │ │ Nodes/Edges │ │  Fact versioning   │
-│  Halls (shared)    │ │ tree-sitter │ │  Staleness detect  │
-│  AAAK compression  │ │ CTE queries │ │                    │
-│  L0-L3 loading     │ │             │ │                    │
-└─────────┬──────────┘ └──────┬──────┘ └─────────┬─────────┘
-          │                   │                   │
-          └───────────────────┼───────────────────┘
-                              │
-                    ┌─────────▼───────────┐
-                    │  Semantic Field     │
-                    │  (InsaneSearch)     │
-                    │                    │
-                    │  FHRR D=16384      │
-                    │  HNSW index        │
-                    │  Decay/Reinforce   │
-                    │  Associative probe │
-                    └─────────┬───────────┘
-                              │
-                    ┌─────────▼───────────┐
-                    │  IPC Layer          │
-                    │  (fragmind-pigeon)  │
-                    │                    │
-                    │  SPSC rings (shm)  │
-                    │  LOA zero-copy     │
-                    │  COI routing       │
-                    │  QUIC gossip       │
-                    └─────────────────────┘
+       ┌──────────────────────┼──────────────────────┐
+       │                      │                      │
+┌──────▼──────────┐ ┌────────▼────────┐ ┌───────────▼──────────┐
+│  Palace Layer   │ │  Graph Layer    │ │  Temporal Layer      │
+│                 │ │                 │ │                      │
+│  Wings/Rooms    │ │  Adjacency list │ │  Validity windows    │
+│  AAAK compress  │ │  Pure Go maps   │ │  Fact versioning     │
+│  L0-L3 loading  │ │  BFS traversal  │ │  Staleness detect    │
+└──────┬──────────┘ └────────┬────────┘ └───────────┬──────────┘
+       │                     │                      │
+       └─────────────────────┼──────────────────────┘
+                             │
+                   ┌─────────▼───────────┐
+                   │  Scratch-Engram     │
+                   │                     │
+                   │  O(1) hash buckets  │
+                   │  Tree neighborhoods │
+                   │  Session-scoped     │
+                   │  above/beside/below │
+                   └─────────┬───────────┘
+                             │
+                   ┌─────────▼───────────┐
+                   │  Semantic Field     │
+                   │  (InsaneSearch)     │
+                   │                     │
+                   │  FHRR D=16384      │
+                   │  HNSW index        │
+                   │  Decay/Reinforce   │
+                   │  Associative probe │
+                   └─────────┬───────────┘
+                             │
+                   ┌─────────▼───────────┐
+                   │  IPC Layer          │
+                   │  (fragmind-pigeon)  │
+                   │                     │
+                   │  SPSC rings (shm)  │
+                   │  LOA zero-copy     │
+                   │  COI routing       │
+                   │  QUIC gossip       │
+                   └─────────────────────┘
 ```
 
 ## Layer Details
@@ -126,6 +160,76 @@ type Graph struct {
 - **Lookup** -- O(1) by ID, by qualified name, or by file path
 
 **Persistence:** gob serialization to disk. Atomic write (temp + rename). Source of truth is always the source code -- the serialized graph is a rebuild cache.
+
+### Layer 1b: Scratch-Engram
+
+Session-scoped O(1) pattern memory with pre-materialized tree neighborhoods.
+
+**Core idea:** When a developer touches `auth.Validate(ctx, token)`, don't just cache that pattern — pre-assemble the entire local tree: who calls it, what's beside it, what it calls. Next time anything in that neighborhood surfaces, the entire context is already assembled.
+
+```go
+type ScratchEngram struct {
+    mu      sync.RWMutex
+    buckets map[uint64]*Bucket   // hash(pattern) -> bucket
+    graph   *graph.Graph         // for neighborhood assembly
+}
+
+type Bucket struct {
+    Pattern   string             // the code pattern that was touched
+    NodeID    uint32             // primary graph node
+    Above     []Neighbor         // callers, parent scope, container
+    Beside    []Neighbor         // siblings in same scope/file/community
+    Below     []Neighbor         // callees, contained entities
+    Scratch   []string           // session notes, context snippets
+    HitCount  uint32             // reinforcement counter
+    CreatedAt int64              // unix ns
+    LastHit   int64              // unix ns
+}
+
+type Neighbor struct {
+    NodeID        uint32
+    QualifiedName string
+    Kind          graph.NodeKind
+    Relation      string         // "calls", "called_by", "sibling", "contains"
+}
+```
+
+**Neighborhood assembly (on first touch):**
+
+```
+Touch("auth.Validate")
+  │
+  ├─ Above: backward edges from auth.Validate
+  │    → handler.HandleLogin (CALLS, depth 1)
+  │    → middleware.Auth (CALLS, depth 2)
+  │    → auth (CONTAINS, parent scope)
+  │
+  ├─ Beside: sibling nodes in same file + same parent
+  │    → auth.Refresh (same file, same parent)
+  │    → auth.Logout (same file, same parent)
+  │    → auth.TokenClaims (same file, type)
+  │
+  └─ Below: forward edges from auth.Validate
+       → db.FindUser (CALLS, depth 1)
+       → jwt.Parse (CALLS, depth 1)
+       → auth.checkExpiry (CALLS, depth 1)
+```
+
+**Query cascade:**
+
+```go
+func (d *DualStore) Search(query string, k int) []SearchResult {
+    // 1. Scratch-engram: O(1) exact pattern hit
+    if bucket := d.engram.Probe(query); bucket != nil {
+        return bucketToResults(bucket) // instant, full context
+    }
+    // 2. FHRR probe: O(log n) fuzzy match
+    // 3. Keyword search: substring match
+    // 4. Merge + return
+}
+```
+
+**Lifecycle:** Session-scoped. Buckets accumulate during interactive work. HitCount tracks reinforcement (frequently accessed patterns stay hot). Configurable max size with LRU eviction. Discarded on session end or optionally persisted for next session warmup.
 
 ### Layer 2: Semantic Field (InsaneSearch)
 

@@ -14,37 +14,49 @@ AI coding assistants re-read entire codebases for every task. code-review-graph 
 ## Architecture
 
 ```
-Claude / MCP Clients
-        |  MCP (stdio)
-        v
-+--------------------------------------------------+
-|  go-figure-graph                                  |
-|                                                   |
-|  Palace Layer          Graph Layer                |
-|  (MemPalace)           (code-review-graph)        |
-|  Wings/Rooms/Halls     Adjacency lists            |
-|  AAAK compression      tree-sitter AST            |
-|  L0-L3 loading         Impact radius / flows      |
-|       |                       |                   |
-|       +----------+------------+                   |
-|                  |                                 |
-|  Semantic Field (InsaneSearch)                     |
-|  FHRR ComplexVec D=16384                           |
-|  Bind/Unbind/Superpose                             |
-|  HNSW probe, decay, reinforce                      |
-|       |                                            |
-|  Pigeon IPC (fragmind)                             |
-|  SPSC rings, LOA zero-copy                         |
-|  COI routing, QUIC gossip                          |
-+--------------------------------------------------+
+Query arrives
+    |
+    v  O(1)
+Scratch-Engram -----> hit? return pre-assembled tree neighborhood
+    |                 (above/beside/below in one bucket)
+    v  O(log n)
+Semantic Field -----> fuzzy match via FHRR partial-cue probe
+    |
+    v  O(1)/hop
+Graph Store --------> BFS on adjacency lists for structure
 ```
 
-## Dual-Representation Model
+Full system:
 
-Every code entity gets two representations:
+```
++-----------------------------------------------------------+
+|  go-figure-graph                                          |
+|                                                           |
+|  Palace Layer          Graph Layer        Temporal Layer   |
+|  Wings/Rooms/Halls     Adjacency lists    Fact validity    |
+|  AAAK compression      Pure Go maps       Staleness detect |
+|  L0-L3 loading         BFS traversal                      |
+|       |                       |                  |        |
+|       +-----------+-----------+------------------+        |
+|                   |                                        |
+|  Scratch-Engram (session-scoped, O(1))                    |
+|  Hash buckets with above/beside/below neighborhoods       |
+|       |                                                    |
+|  Semantic Field (InsaneSearch)                             |
+|  FHRR ComplexVec D=16384, HNSW probe, decay/reinforce     |
+|       |                                                    |
+|  Pigeon IPC (fragmind, optional)                          |
+|  SPSC rings, LOA zero-copy, QUIC gossip                   |
++-----------------------------------------------------------+
+```
+
+## Triple-Representation Model
+
+Every code entity gets three representations:
 
 1. **Graph node** in native adjacency lists -- explicit edges (CALLS, IMPORTS, INHERITS) for deterministic traversal
 2. **Hypervector** in the semantic field -- for associative retrieval via partial cues
+3. **Engram bucket** (on touch) -- pre-assembled tree neighborhood for O(1) context recall
 
 ```go
 // A function's semantic core encodes its structural identity
@@ -78,7 +90,8 @@ Probe with a partial cue ("a Python function related to auth") and get back the 
 | Search | sentence-transformers (384-dim) | FHRR hypervectors (16384-dim, no ML) |
 | IPC | N/A (single process) | shared-memory rings (~167ns) |
 | Concurrency | asyncio.to_thread() | goroutines + lock-free rings |
-| CGo deps | go-sqlite3 | tree-sitter only |
+| CGo deps | go-sqlite3, tree-sitter | **none** (pure Go) |
+| Parser | tree-sitter via Python bindings | go/ast + regex extractors |
 
 ## Project Structure
 
@@ -88,8 +101,9 @@ go-figure-graph/
     gfg/              CLI (build, update, watch, serve)
     gfg-mcp/          MCP server (stdio)
   pkg/
-    graph/             Native Go graph store
-    parser/            tree-sitter AST extraction
+    graph/             Native Go graph store (adjacency lists)
+    engram/            Scratch-engram (O(1) tree neighborhoods)
+    parser/            Pure Go per-language extractors
     field/             InsaneSearch semantic field
     palace/            MemPalace organization
     ipc/               fragmind pigeon integration
@@ -98,7 +112,7 @@ go-figure-graph/
     communities/       Leiden clustering
     changes/           Git change detection + risk scoring
   internal/
-    treesitter/        Language-specific parsers
+    lang/              Per-language parsers (go/ast, regex)
     temporal/          Temporal knowledge graph
 ```
 

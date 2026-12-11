@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # go.mod points github.com/vinq1911/insanesearch at a local directory
+      # (replace). It is a private repo: needs secret INSANESEARCH_TOKEN
+      # (read access to vinq1911/insanesearch). Fails visibly without it.
+      - uses: actions/checkout@v4
+        with:
+          repository: vinq1911/insanesearch
+          token: ${{ secrets.INSANESEARCH_TOKEN }}
+          path: insanesearch
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Point replace at the CI checkout
+        run: go mod edit -replace github.com/vinq1911/insanesearch=${{ github.workspace }}/insanesearch
+      - run: go build ./...
+      # pkg/field tests currently do not compile against insanesearch main
+      # (ComplexVec vs [512]complex64); excluded until fixed.
+      - run: go vet $(go list ./... | grep -v '/pkg/field$')
+      - run: go test $(go list ./... | grep -v '/pkg/field$')

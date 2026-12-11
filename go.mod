@@ -2,6 +2,8 @@ module github.com/vinq1911/go-figure-graph
 
 go 1.26
 
+toolchain go1.26.12
+
 replace github.com/vinq1911/insanesearch => /Users/tuomas/Projects/InsaneSearch
 
 require (
@@ -12,5 +14,5 @@ require (
 	github.com/viterin/partial v1.1.0 // indirect
 	github.com/viterin/vek v0.4.2 // indirect
 	golang.org/x/exp v0.0.0-20240506185415-9bf2ced13842 // indirect
-	golang.org/x/sys v0.11.0 // indirect
+	golang.org/x/sys v0.44.0 // indirect
 )

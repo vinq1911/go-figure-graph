@@ -12,11 +12,11 @@ jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # go.mod points github.com/vinq1911/insanesearch at a local directory
       # (replace). It is a private repo: needs secret INSANESEARCH_TOKEN
       # (read access to vinq1911/insanesearch). Fails visibly without it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: vinq1911/insanesearch
           token: ${{ secrets.INSANESEARCH_TOKEN }}
